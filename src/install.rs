@@ -139,15 +139,29 @@ fn unpack(file: &Path, name: &str, dest: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Write `content` to `path` unless it already holds exactly that.
+/// Write `content` to `path` unless it already holds exactly that. The file
+/// is readable by this user only, since it may hold keys.
 pub fn write_if_changed(path: &Path, content: &str) -> Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let private = || {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("cannot change permissions of {}", path.display()))
+    };
     if fs::read_to_string(path).is_ok_and(|old| old == content) {
-        return Ok(());
+        return private();
     }
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     }
-    fs::write(path, content).with_context(|| format!("cannot write {}", path.display()))
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .and_then(|mut f| f.write_all(content.as_bytes()))
+        .with_context(|| format!("cannot write {}", path.display()))?;
+    private()
 }
 
 #[cfg(test)]
@@ -254,6 +268,11 @@ mod tests {
         write_if_changed(&p, "{}").unwrap();
         assert_eq!(fs::metadata(&p).unwrap().modified().unwrap(), t1);
         write_if_changed(&p, "{\"a\": 1}").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         assert_eq!(fs::read_to_string(&p).unwrap(), "{\"a\": 1}");
     }
 }

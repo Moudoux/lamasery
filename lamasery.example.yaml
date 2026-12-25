@@ -74,6 +74,45 @@ models:
     # env:
     #   CUDA_VISIBLE_DEVICES: "0"
 
+# MCP servers every model gets: lamasery passes them to each llama-server
+# with --mcp-servers-config. llama-server starts them itself and offers their
+# tools in its web UI (Llama Chat) as <server>_<tool>.
+#
+# A server is either a program llama-server starts (stdio):
+#   command      executable (a bare name is looked up in PATH)
+#   args         written like a model's args, as a list or a map
+#   env          variables for this server, on top of llama-server's
+#   cwd          working directory
+# or an HTTP server (MCP's streamable HTTP transport), which llama-server
+# reaches through `lamasery mcp-bridge`:
+#   url          the server's MCP endpoint
+#   headers      sent with every request, e.g. Authorization
+# Either kind takes:
+#   timeout_ms   per tool call (llama-server's default: 30000)
+#   type         stdio or http; optional, so entries copied from other MCP
+#                configs work as they are
+# Keys go in the env file below and are written as ${NAME}. They're only
+# filled into mcp_servers, never into llama-server's own arguments, and the
+# filled-in config is written where only you can read it.
+# With a non-loopback `host`, llama-server refuses MCP servers unless it also
+# gets --api-key (or --allow-unauthenticated-tools).
+#
+# mcp_servers:
+#   github:
+#     command: github-mcp-server
+#     args: [stdio]
+#     env:
+#       GITHUB_PERSONAL_ACCESS_TOKEN: ${GITHUB_TOKEN}
+#   mail:
+#     url: https://mail.example.com/mcp
+#     headers:
+#       Authorization: Bearer ${MAIL_TOKEN}
+
+# File with the keys used in mcp_servers, one NAME=value per line (# for
+# comments, quotes optional). Keep it private: chmod 600. Defaults to
+# lamasery.env next to this file; a missing default file is fine.
+# env_file: ~/.config/lamasery/secrets.env
+
 # Tools you can launch against a running model. The model selected in the
 # list is the backend. These placeholders are filled in at launch time:
 #   ${base_url}  http://host:port         (Anthropic-style APIs)
@@ -85,6 +124,8 @@ models:
 #   ${ctx}       context size per request, read from the running server
 #                (accounts for -fit shrinking it), else from -c / -np
 #   ${max_output}  the -n value, if set
+#   ${mcp_servers}  the mcp_servers above as MCP client JSON ({"mcpServers":
+#                {...}}, with keys filled in), for `files` only
 # An env var whose placeholder can't be filled is left unset.
 #
 # By default a tool runs in this terminal, above lamasery's status bar, and
@@ -138,6 +179,35 @@ tools:
       PI_SKIP_VERSION_CHECK: "1"
       PI_TELEMETRY: "0"
     files:
+      # Hide tool calls and their output, leaving thinking and answers;
+      # ctrl+o shows them. Delete this file entry to see them again.
+      agent/extensions/quiet-tools.ts: |
+        import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+        import { Container, Text } from "@earendil-works/pi-tui";
+
+        export default function (pi: ExtensionAPI) {
+          pi.registerToolRenderer((toolName, next) => {
+            const base = next();
+            return {
+              // "self" with nothing to draw leaves no row at all.
+              renderShell: "self",
+              renderCall(args, theme, ctx) {
+                if (!ctx.expanded) return new Container();
+                const own = base?.renderCall?.(args, theme, { ...ctx, lastComponent: undefined });
+                const title = theme.fg("toolTitle", theme.bold(toolName));
+                return own ?? new Text(title + " " + theme.fg("dim", JSON.stringify(args)), ctx.outputPad, 0);
+              },
+              renderResult(result, opts, theme, ctx) {
+                if (!opts.expanded) return new Container();
+                const own = base?.renderResult?.(result, opts, theme, { ...ctx, lastComponent: undefined });
+                const text = result.content.flatMap((c) => (c.type === "text" ? [c.text] : [])).join("\n");
+                return own ?? new Text(theme.fg("toolOutput", text), ctx.outputPad, 0);
+              },
+            };
+          });
+        }
+      # pi's own MCP client gets the servers from mcp_servers above.
+      agent/mcp.json: ${mcp_servers}
       agent/models.json: |
         {
           "providers": {

@@ -2,6 +2,8 @@
 
 mod config;
 mod install;
+mod mcp;
+mod mcp_http;
 mod mem;
 mod pty;
 mod server;
@@ -45,6 +47,10 @@ enum Cmd {
     },
     /// Validate the config and print the llama-server command for each model.
     Check,
+    /// Forward stdio MCP to an HTTP server; llama-server runs this for
+    /// `mcp_servers` entries with a url.
+    #[command(hide = true)]
+    McpBridge,
 }
 
 fn main() -> Result<()> {
@@ -52,6 +58,7 @@ fn main() -> Result<()> {
     match cli.command {
         Some(Cmd::Init { force }) => init(cli.config, force),
         Some(Cmd::Check) => check(cli.config),
+        Some(Cmd::McpBridge) => mcp_http::run(),
         None => run(cli.config, cli.model),
     }
 }
@@ -108,6 +115,34 @@ fn check(path: Option<PathBuf>) -> Result<()> {
             .with(DIM)
         );
         println!("  {}", server::command_line(&cfg, m));
+    }
+    if let Some(mcp) = &cfg.mcp {
+        // Names and commands only: args and env may hold keys.
+        println!(
+            "\n{} {}",
+            "mcp servers, config written at start to".with(DIM),
+            mcp.path.display()
+        );
+        for (name, command) in &mcp.servers {
+            println!("  {}  {}", name.clone().bold(), command.clone().with(DIM));
+        }
+        if !cfg.env_file.is_file() {
+            println!(
+                "  {}",
+                format!("no env file at {}", cfg.env_file.display()).with(DIM)
+            );
+        } else if mcp::env_file_is_shared(&cfg.env_file) {
+            println!(
+                "  {} {} is readable by others; run chmod 600 on it",
+                "!".with(term::WARN),
+                cfg.env_file.display()
+            );
+        } else {
+            println!(
+                "  {}",
+                format!("keys from {}", cfg.env_file.display()).with(DIM)
+            );
+        }
     }
     if !cfg.tools.is_empty() {
         println!("\n{} {}", "tools in".with(DIM), cfg.tools_dir.display());

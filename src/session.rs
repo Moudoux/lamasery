@@ -703,7 +703,14 @@ pub fn tool_files(
     m: &ModelConfig,
     ctx: Option<u64>,
 ) -> Result<Vec<(PathBuf, String)>> {
-    let vars = tool_vars(cfg, tool, m, ctx);
+    let mut vars = tool_vars(cfg, tool, m, ctx);
+    // Only in files, which are written private: the servers may hold keys
+    // that mustn't end up in a tool's argv or environment.
+    let mcp = match &cfg.mcp {
+        Some(mcp) => mcp.client_json.clone(),
+        None => "{\"mcpServers\": {}}".to_string(),
+    };
+    vars.insert("mcp_servers".into(), mcp);
     let mut out = Vec::new();
     for (path, template) in &tool.files {
         let content = config::expand(template, &vars);
@@ -908,9 +915,20 @@ mod tests {
         let m = &cfg.models[0];
 
         let files = tool_files(&cfg, pi, m, Some(32768)).unwrap();
-        assert_eq!(files.len(), 1);
-        assert_eq!(files[0].0, dir.join("tools/pi/agent/models.json"));
-        let json: serde_json::Value = serde_json::from_str(&files[0].1).unwrap();
+        assert_eq!(files.len(), 3);
+        assert_eq!(
+            files[0].0,
+            dir.join("tools/pi/agent/extensions/quiet-tools.ts")
+        );
+        // The extension is TypeScript: no lamasery placeholder may touch it.
+        let ext = &cfg.tools.iter().find(|t| t.name == "pi").unwrap().files["agent/extensions/quiet-tools.ts"];
+        assert_eq!(&files[0].1, ext);
+        assert_eq!(files[1].0, dir.join("tools/pi/agent/mcp.json"));
+        // No mcp_servers in the example: an empty but valid list.
+        let mcp: serde_json::Value = serde_json::from_str(&files[1].1).unwrap();
+        assert_eq!(mcp, serde_json::json!({"mcpServers": {}}));
+        assert_eq!(files[2].0, dir.join("tools/pi/agent/models.json"));
+        let json: serde_json::Value = serde_json::from_str(&files[2].1).unwrap();
         let provider = &json["providers"]["lamasery"];
         assert_eq!(provider["baseUrl"], "http://127.0.0.1:8080/v1");
         assert_eq!(provider["models"][0]["id"], m.model_id());

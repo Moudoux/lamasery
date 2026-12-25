@@ -82,3 +82,43 @@ in, so they always match the running model. The example config sets up the
       agent/models.json: |
         {"providers": {"lamasery": {"baseUrl": "${api_base}", ...}}}
 ```
+
+## MCP servers
+
+`mcp_servers` gives every model the same MCP tools: lamasery passes them to
+each llama-server (`--mcp-servers-config`), which runs them and offers their
+tools in its web UI. Keys go in `lamasery.env` next to the config (or the
+`env_file` you set), one `NAME=value` per line, and are written as `${NAME}`:
+
+```yaml
+mcp_servers:
+  github:                      # a program llama-server starts (stdio)
+    command: github-mcp-server
+    args: [stdio]
+    env:
+      GITHUB_PERSONAL_ACCESS_TOKEN: ${GITHUB_TOKEN}
+  mail:                        # an HTTP server
+    url: https://mail.example.com/mcp
+    headers:
+      Authorization: Bearer ${MAIL_TOKEN}
+```
+
+```sh
+# lamasery.env (chmod 600)
+GITHUB_TOKEN=github_pat_...
+MAIL_TOKEN=...
+```
+
+These tools show up in llama-server's web UI. Tools you launch with `t`
+talk to the model's API and don't see them; to give one the same servers,
+write `${mcp_servers}` (MCP client JSON, keys filled in) into one of its
+`files`. The example config does this for pi with
+`agent/mcp.json: ${mcp_servers}`.
+
+llama-server only starts stdio servers, so for a `url` it runs
+`lamasery mcp-bridge`, which forwards to the server over HTTP and trusts the
+system's certificate store (a local CA works).
+
+Keys are only filled into `mcp_servers`, never into llama-server's command
+line, so `check` and the logs don't show them. The filled-in config is
+written to `$XDG_RUNTIME_DIR/lamasery/` (mode 600) before each start.

@@ -31,6 +31,9 @@ struct RawConfig {
     models: Vec<RawModel>,
     #[serde(default)]
     tools: Vec<RawTool>,
+    env_file: Option<String>,
+    #[serde(default)]
+    mcp_servers: BTreeMap<String, crate::mcp::RawMcpServer>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -160,6 +163,10 @@ pub struct Config {
     pub tools: Vec<ToolConfig>,
     /// Where each tool's own folder is (`<tools_dir>/<slug of its name>`).
     pub tools_dir: PathBuf,
+    /// Keys for `mcp_servers`, as `NAME=value` lines.
+    pub env_file: PathBuf,
+    /// MCP servers every llama-server gets, if any are configured.
+    pub mcp: Option<crate::mcp::Mcp>,
 }
 
 #[derive(Debug, Clone)]
@@ -282,6 +289,26 @@ pub fn load(path: &Path) -> Result<Config> {
         .unwrap_or_else(|| base.clone());
     let common = raw.common_args.to_argv(&vars).context("in common_args")?;
 
+    let env_file = raw
+        .env_file
+        .as_deref()
+        .map(|f| resolve(f, &base))
+        .unwrap_or_else(|| base.join("lamasery.env"));
+    let mcp = if raw.mcp_servers.is_empty() {
+        None
+    } else {
+        let secrets = crate::mcp::read_env_file(&env_file, raw.env_file.is_some())?;
+        let exe = std::env::current_exe().context("cannot find lamasery's own binary")?;
+        Some(crate::mcp::Mcp::build(
+            &raw.mcp_servers,
+            &vars,
+            &secrets,
+            &path,
+            &env_file,
+            &exe,
+        )?)
+    };
+
     let mut models = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for m in raw.models {
@@ -303,6 +330,12 @@ pub fn load(path: &Path) -> Result<Config> {
         );
         if let Some(a) = &m.alias {
             argv.extend(["--alias".into(), a.clone()]);
+        }
+        if let Some(mcp) = &mcp {
+            argv.extend([
+                "--mcp-servers-config".into(),
+                mcp.path.to_string_lossy().into_owned(),
+            ]);
         }
         argv.extend([
             "--host".into(),
@@ -395,6 +428,8 @@ pub fn load(path: &Path) -> Result<Config> {
         models,
         tools,
         tools_dir,
+        env_file,
+        mcp,
     })
 }
 

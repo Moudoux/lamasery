@@ -4,5 +4,7 @@
 # Personal config; see lamasery.example.yaml
 /lamasery.yaml
 /lamasery.yml
+/lamasery.env
+/run
 /run.sh
 /tools

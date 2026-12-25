@@ -214,6 +214,9 @@ pub fn fetch_ctx(base: &str) -> Option<u64> {
 
 impl Server {
     pub fn spawn(cfg: &Config, m: &ModelConfig, logs: Logs) -> Result<Self> {
+        if let Some(mcp) = &cfg.mcp {
+            mcp.write().context("cannot write the MCP servers config")?;
+        }
         let mut cmd = Command::new(&cfg.llama_server);
         cmd.args(&m.argv)
             .envs(&m.env)
