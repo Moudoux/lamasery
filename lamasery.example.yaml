@@ -10,6 +10,11 @@
 # Path to the llama-server binary.
 llama_server: ${llama}/build/bin/llama-server
 
+# Path to the basalt binary, for models with `backend: basalt`. Basalt is
+# another engine for NVIDIA cards (https://github.com/FahadAlAlawi/basalt-RTX40
+# for the RTX 40 series) that runs .basalt packs instead of GGUFs.
+# basalt: ~/Documents/Code/basalt-rtx40/basalt-rtx40-v0.3.17-linux-x64/bin/basalt
+
 # Shortcuts for long paths, used as ${name} below.
 vars:
   llama: ~/Documents/Code/llama.cpp
@@ -22,10 +27,15 @@ host: 127.0.0.1
 # Defaults to the directory of this file.
 # working_dir: ${llama}
 
-# Arguments given to every model, before the model's own `args`.
+# Arguments given to every llama-server model, before the model's own `args`.
 common_args:
   -fa: on
   --no-warmup: true
+
+# The same for basalt models.
+# basalt_args:
+#   --kv: int8
+#   --ple-io: direct
 
 # Command used to open the web UI. Defaults to xdg-open.
 # browser: firefox
@@ -73,6 +83,18 @@ models:
     # Extra environment variables for llama-server.
     # env:
     #   CUDA_VISIBLE_DEVICES: "0"
+
+  # A model served by basalt. `args` are flags of `basalt serve` and
+  # `basalt --help`; `mcp_servers` below don't apply, since basalt has no MCP
+  # client (tools you launch, such as pi, still get them).
+  # - name: Qwen4 35B A3B (basalt)
+  #   backend: basalt        # default: llama
+  #   model: ${models}/Qwen4-35B-A3B-NVFP4.basalt
+  #   port: 8080
+  #   alias: qwen4-35b-a3b
+  #   max_output: 32768      # for ${max_output} in tools; basalt has no -n
+  #   args:
+  #     --max-context: 131072
 
 # MCP servers every model gets: lamasery passes them to each llama-server
 # with --mcp-servers-config. llama-server starts them itself and offers their
@@ -123,7 +145,7 @@ models:
 #   ${tool_dir}  the tool's own folder: <tools_dir>/<tool name in lowercase>
 #   ${ctx}       context size per request, read from the running server
 #                (accounts for -fit shrinking it), else from -c / -np
-#   ${max_output}  the -n value, if set
+#   ${max_output}  the model's max_output, else its -n value, if set
 #   ${mcp_servers}  the mcp_servers above as MCP client JSON ({"mcpServers":
 #                {...}}, with keys filled in), for `files` only
 # An env var whose placeholder can't be filled is left unset.

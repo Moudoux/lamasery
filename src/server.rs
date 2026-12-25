@@ -1,4 +1,4 @@
-//! One running llama-server process: its log capture, health polling and
+//! One running model server (llama-server or basalt): its log capture, health polling and
 //! shutdown.
 
 use std::collections::VecDeque;
@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
-use crate::config::{Config, ModelConfig};
+use crate::config::{Backend, Config, ModelConfig};
 
 /// Grace period between SIGTERM and SIGKILL.
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -120,6 +120,7 @@ const HEALTH_READY: u8 = 1;
 
 pub struct Server {
     child: Child,
+    backend: Backend,
     pub pid: u32,
     pub started: Instant,
     pub stopping_since: Option<Instant>,
@@ -186,8 +187,8 @@ pub fn port_in_use(host: &str, port: u16) -> bool {
     std::net::TcpListener::bind((h, port)).is_err()
 }
 
-pub fn command_line(cfg: &Config, m: &ModelConfig) -> String {
-    let mut parts = vec![cfg.llama_server.to_string_lossy().into_owned()];
+pub fn command_line(m: &ModelConfig) -> String {
+    let mut parts = vec![m.program.to_string_lossy().into_owned()];
     parts.extend(m.argv.iter().cloned());
     shell_words::join(parts)
 }
@@ -214,10 +215,10 @@ pub fn fetch_ctx(base: &str) -> Option<u64> {
 
 impl Server {
     pub fn spawn(cfg: &Config, m: &ModelConfig, logs: Logs) -> Result<Self> {
-        if let Some(mcp) = &cfg.mcp {
+        if let (Some(mcp), Backend::Llama) = (&cfg.mcp, m.backend) {
             mcp.write().context("cannot write the MCP servers config")?;
         }
-        let mut cmd = Command::new(&cfg.llama_server);
+        let mut cmd = Command::new(&m.program);
         cmd.args(&m.argv)
             .envs(&m.env)
             .current_dir(&m.working_dir)
@@ -236,10 +237,10 @@ impl Server {
             });
         }
 
-        log(&logs, format!("$ {}", command_line(cfg, m)));
+        log(&logs, format!("$ {}", command_line(m)));
         let mut child = cmd
             .spawn()
-            .with_context(|| format!("cannot start {}", cfg.llama_server.display()))?;
+            .with_context(|| format!("cannot start {}", m.program.display()))?;
         let pid = child.id();
 
         let alive = Arc::new(AtomicBool::new(true));
@@ -255,6 +256,7 @@ impl Server {
 
         Ok(Self {
             child,
+            backend: m.backend,
             pid,
             started: Instant::now(),
             stopping_since: None,
@@ -266,20 +268,27 @@ impl Server {
     /// Ask the server to stop; `poll` escalates to SIGKILL after a timeout.
     pub fn stop(&mut self) {
         if self.stopping_since.is_none() {
-            self.signal(libc::SIGTERM);
+            let pid = self.pid as libc::pid_t;
+            match self.backend {
+                Backend::Llama => self.signal(-pid, libc::SIGTERM),
+                // basalt's server shuts its engine process down itself; a
+                // signal to the group would end the engine under it.
+                Backend::Basalt => self.signal(pid, libc::SIGTERM),
+            }
             self.stopping_since = Some(Instant::now());
         }
     }
 
     pub fn kill(&mut self) {
-        self.signal(libc::SIGKILL);
+        self.signal(-(self.pid as libc::pid_t), libc::SIGKILL);
     }
 
-    fn signal(&self, sig: libc::c_int) {
-        // SAFETY: plain syscall; negative pid targets the process group we
-        // created at spawn time.
+    /// Signal `target`; a negative pid is the process group we created at
+    /// spawn time.
+    fn signal(&self, target: libc::pid_t, sig: libc::c_int) {
+        // SAFETY: plain syscall.
         unsafe {
-            libc::kill(-(self.pid as libc::pid_t), sig);
+            libc::kill(target, sig);
         }
     }
 

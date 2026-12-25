@@ -1,4 +1,4 @@
-//! YAML configuration: where llama-server lives, which models to serve, and
+//! YAML configuration: where the backends live, which models to serve, and
 //! which coding tools can be pointed at a running model.
 
 use std::collections::BTreeMap;
@@ -14,6 +14,7 @@ pub const EXAMPLE_CONFIG: &str = include_str!("../lamasery.example.yaml");
 #[serde(deny_unknown_fields)]
 struct RawConfig {
     llama_server: String,
+    basalt: Option<String>,
     #[serde(default)]
     vars: BTreeMap<String, String>,
     #[serde(default = "default_host")]
@@ -21,6 +22,8 @@ struct RawConfig {
     working_dir: Option<String>,
     #[serde(default)]
     common_args: Args,
+    #[serde(default)]
+    basalt_args: Args,
     browser: Option<String>,
     terminal: Option<Vec<String>>,
     #[serde(default = "default_log_lines")]
@@ -40,10 +43,13 @@ struct RawConfig {
 #[serde(deny_unknown_fields)]
 struct RawModel {
     name: String,
+    #[serde(default)]
+    backend: Backend,
     model: String,
     #[serde(default = "default_port")]
     port: u16,
     alias: Option<String>,
+    max_output: Option<u64>,
     working_dir: Option<String>,
     #[serde(default)]
     args: Args,
@@ -74,7 +80,27 @@ struct RawDownload {
     sha256: String,
 }
 
-/// llama-server arguments, written either as a map or as a list:
+/// The program that serves a model.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Backend {
+    /// llama.cpp's llama-server.
+    #[default]
+    Llama,
+    /// `basalt serve`, for `.basalt` packs.
+    Basalt,
+}
+
+impl Backend {
+    pub fn label(self) -> &'static str {
+        match self {
+            Backend::Llama => "llama-server",
+            Backend::Basalt => "basalt",
+        }
+    }
+}
+
+/// A server's arguments, written either as a map or as a list:
 ///
 /// ```yaml
 /// args:              # map: one flag per key
@@ -151,7 +177,6 @@ fn default_log_lines() -> usize {
 #[derive(Debug, Clone)]
 pub struct Config {
     pub path: PathBuf,
-    pub llama_server: PathBuf,
     pub host: String,
     pub vars: BTreeMap<String, String>,
     pub browser: Option<String>,
@@ -172,25 +197,38 @@ pub struct Config {
 #[derive(Debug, Clone)]
 pub struct ModelConfig {
     pub name: String,
+    pub backend: Backend,
+    /// The backend's executable.
+    pub program: PathBuf,
     pub model: PathBuf,
     pub port: u16,
     pub alias: Option<String>,
+    /// Most tokens per reply that tools should ask for.
+    pub max_output: Option<u64>,
     pub working_dir: PathBuf,
-    /// Fully expanded argv for llama-server, excluding the binary itself.
+    /// Fully expanded argv for `program`, excluding the binary itself.
     pub argv: Vec<String>,
     pub env: BTreeMap<String, String>,
 }
 
 impl ModelConfig {
+    /// Context size per request as configured, if it is.
+    pub fn configured_ctx(&self) -> Option<u64> {
+        let number = |flags: &[&str]| self.arg_value(flags)?.parse::<u64>().ok();
+        let ctx = match self.backend {
+            Backend::Llama => {
+                let slots = number(&["-np", "--parallel"]).unwrap_or(1);
+                number(&["-c", "--ctx-size"])? / slots.max(1)
+            }
+            // Every basalt slot reaches the whole context.
+            Backend::Basalt => number(&["--max-context"])?,
+        };
+        (ctx > 0).then_some(ctx)
+    }
+
     /// Value of the last occurrence of any of `flags` in the argv.
     pub fn arg_value(&self, flags: &[&str]) -> Option<&str> {
-        let mut found = None;
-        for w in self.argv.windows(2) {
-            if flags.contains(&w[0].as_str()) {
-                found = Some(w[1].as_str());
-            }
-        }
-        found
+        last_value(&self.argv, flags)
     }
 
     /// The model id that clients should request.
@@ -202,6 +240,12 @@ impl ModelConfig {
                 .unwrap_or_else(|| self.name.clone())
         })
     }
+}
+
+fn last_value<'a>(argv: &'a [String], flags: &[&str]) -> Option<&'a str> {
+    argv.windows(2)
+        .rfind(|w| flags.contains(&w[0].as_str()))
+        .map(|w| w[1].as_str())
 }
 
 /// Tool definitions keep their templates unexpanded: `${base_url}`, `${port}`
@@ -282,12 +326,14 @@ pub fn load(path: &Path) -> Result<Config> {
     };
 
     let llama_server = resolve(&raw.llama_server, &base);
+    let basalt = raw.basalt.as_deref().map(|b| resolve(b, &base));
     let global_wd = raw
         .working_dir
         .as_deref()
         .map(|w| resolve(w, &base))
         .unwrap_or_else(|| base.clone());
     let common = raw.common_args.to_argv(&vars).context("in common_args")?;
+    let basalt_common = raw.basalt_args.to_argv(&vars).context("in basalt_args")?;
 
     let env_file = raw
         .env_file
@@ -321,8 +367,34 @@ pub fn load(path: &Path) -> Result<Config> {
             .map(|w| resolve(w, &base))
             .unwrap_or_else(|| global_wd.clone());
         let model = resolve(&m.model, &working_dir);
-        let mut argv = vec!["-m".to_string(), model.to_string_lossy().into_owned()];
-        argv.extend(common.iter().cloned());
+        let file = model.to_string_lossy().into_owned();
+        let (program, mut argv) = match m.backend {
+            Backend::Llama => {
+                let mut argv = vec!["-m".to_string(), file];
+                argv.extend(common.iter().cloned());
+                (llama_server.clone(), argv)
+            }
+            Backend::Basalt => {
+                let Some(program) = basalt.clone() else {
+                    bail!("model {:?} uses basalt: set `basalt` to its binary", m.name);
+                };
+                // /health answers 200 during the load by default.
+                let mut argv: Vec<String> = [
+                    "serve",
+                    "--health-loading",
+                    "503",
+                    // Trim max_tokens to the context like llama-server does,
+                    // instead of refusing the request.
+                    "--fit-max-tokens",
+                    "--model",
+                ]
+                .map(String::from)
+                .to_vec();
+                argv.push(file);
+                argv.extend(basalt_common.iter().cloned());
+                (program, argv)
+            }
+        };
         argv.extend(
             m.args
                 .to_argv(&vars)
@@ -331,7 +403,8 @@ pub fn load(path: &Path) -> Result<Config> {
         if let Some(a) = &m.alias {
             argv.extend(["--alias".into(), a.clone()]);
         }
-        if let Some(mcp) = &mcp {
+        // basalt has no MCP client.
+        if let (Some(mcp), Backend::Llama) = (&mcp, m.backend) {
             argv.extend([
                 "--mcp-servers-config".into(),
                 mcp.path.to_string_lossy().into_owned(),
@@ -343,6 +416,11 @@ pub fn load(path: &Path) -> Result<Config> {
             "--port".into(),
             m.port.to_string(),
         ]);
+        // basalt has no flag for this; llama-server's own limit is `-n`.
+        let max_output = m.max_output.or_else(|| {
+            let n = last_value(&argv, &["-n", "--predict", "--n-predict"])?;
+            n.parse().ok()
+        });
         let env = m
             .env
             .iter()
@@ -350,9 +428,12 @@ pub fn load(path: &Path) -> Result<Config> {
             .collect();
         models.push(ModelConfig {
             name: m.name,
+            backend: m.backend,
+            program,
             model,
             port: m.port,
             alias: m.alias,
+            max_output: max_output.filter(|&n| n > 0),
             working_dir,
             argv,
             env,
@@ -418,7 +499,6 @@ pub fn load(path: &Path) -> Result<Config> {
 
     Ok(Config {
         path,
-        llama_server,
         host: raw.host,
         vars,
         browser: raw.browser,
@@ -577,5 +657,38 @@ mod tests {
         let raw: RawConfig = serde_norway::from_str(EXAMPLE_CONFIG).unwrap();
         assert!(!raw.models.is_empty());
         assert!(!raw.tools.is_empty());
+    }
+
+    #[test]
+    fn basalt_backend() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-tmp/basalt");
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("c.yaml");
+        let models = "common_args: {-fa: on}\nbasalt_args: {--kv: int8}\nmcp_servers: {x: {command: y}}\nmodels:\n  - {name: L, model: l.gguf, args: {-c: 8192, -np: 2}}\n  - {name: B, backend: basalt, max_output: 4096, model: b.basalt, alias: b, args: {--max-context: 65536, --max-running: 2}}\n";
+        std::fs::write(&p, format!("llama_server: x\nbasalt: bin/basalt\n{models}")).unwrap();
+        let cfg = load(&p).unwrap();
+        let (l, b) = (&cfg.models[0], &cfg.models[1]);
+        assert_eq!(
+            (l.backend, l.configured_ctx()),
+            (Backend::Llama, Some(4096))
+        );
+        assert_eq!(l.arg_value(&["-fa"]), Some("on"));
+        assert!(l.arg_value(&["--mcp-servers-config"]).is_some());
+
+        assert_eq!(b.program, dir.join("bin/basalt"));
+        assert_eq!(b.configured_ctx(), Some(65536));
+        assert_eq!((l.max_output, b.max_output), (None, Some(4096)));
+        assert_eq!(b.argv[0], "serve");
+        assert_eq!(b.arg_value(&["--model"]), dir.join("b.basalt").to_str());
+        assert_eq!(b.arg_value(&["--health-loading"]), Some("503"));
+        assert_eq!(b.arg_value(&["--kv"]), Some("int8"));
+        assert_eq!(b.arg_value(&["--alias"]), Some("b"));
+        for llama_only in ["-m", "-fa", "--mcp-servers-config"] {
+            assert!(!b.argv.iter().any(|a| a == llama_only), "{llama_only}");
+        }
+
+        std::fs::write(&p, format!("llama_server: x\n{models}")).unwrap();
+        let err = load(&p).unwrap_err().to_string();
+        assert!(err.contains("set `basalt`"), "{err}");
     }
 }

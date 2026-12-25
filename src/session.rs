@@ -102,7 +102,7 @@ pub fn run(cfg: &Config, model: &ModelConfig) -> Result<()> {
     }
     if server::port_in_use(&cfg.host, model.port) {
         term::line(format!(
-            "{} port {} is already in use (another llama-server?). Stop it, or change this model's `port`.",
+            "{} port {} is already in use (another model server?). Stop it, or change this model's `port`.",
             "✘".with(BAD),
             model.port
         ));
@@ -262,13 +262,14 @@ impl Session<'_> {
             }
             Some(AfterStop::Leave) => {
                 self.status = Status::Stopped;
-                self.note("llama-server stopped", DIM);
+                self.note(&format!("{} stopped", self.model.backend.label()), DIM);
                 self.leave = true;
             }
             None => {
                 self.note(
                     &format!(
-                        "llama-server {} on its own. r to start again, q for the menu",
+                        "{} {} on its own. r to start again, q for the menu",
+                        self.model.backend.label(),
                         status.label()
                     ),
                     BAD,
@@ -431,7 +432,7 @@ impl Session<'_> {
     fn help(&self) {
         clear_status();
         let rows = [
-            ("o", "open the llama.cpp web UI in your browser"),
+            ("o", "open the web UI in your browser"),
             ("t", "launch a tool (Claude Code, ...) using this model"),
             ("r", "restart the server (start it, if it has exited)"),
             ("l", "pause / resume log output"),
@@ -757,21 +758,10 @@ fn tool_vars(
         ("model".to_string(), m.model_id()),
         ("model_name".to_string(), m.name.clone()),
     ]);
-    let ctx = ctx.or_else(|| {
-        let total: u64 = m.arg_value(&["-c", "--ctx-size"])?.parse().ok()?;
-        let slots: u64 = m
-            .arg_value(&["-np", "--parallel"])
-            .and_then(|n| n.parse().ok())
-            .unwrap_or(1);
-        (total > 0).then(|| total / slots.max(1))
-    });
-    if let Some(c) = ctx {
+    if let Some(c) = ctx.or_else(|| m.configured_ctx()) {
         vars.insert("ctx".into(), c.to_string());
     }
-    if let Some(n) = m
-        .arg_value(&["-n", "--predict", "--n-predict"])
-        .filter(|n| n.parse::<u64>().is_ok_and(|n| n > 0))
-    {
+    if let Some(n) = m.max_output {
         vars.insert("max_output".into(), n.to_string());
     }
     vars
@@ -807,8 +797,12 @@ fn fmt_duration(s: u64) -> String {
 }
 
 /// Generation speed from llama-server's timing lines, e.g.
-/// `eval time = 1234.5 ms / 100 tokens (12.3 ms per token, 81.03 tokens per second)`.
+/// `eval time = 1234.5 ms / 100 tokens (12.3 ms per token, 81.03 tokens per second)`,
+/// or basalt's `[server] s1 done  pp=40/0c 0.2s  tg=500 134.8t/s ...`.
 fn parse_tps(line: &str) -> Option<f64> {
+    if let Some(t) = parse_basalt_tps(line) {
+        return Some(t);
+    }
     if !line.contains("eval time") || line.contains("prompt eval") {
         return None;
     }
@@ -819,7 +813,15 @@ fn parse_tps(line: &str) -> Option<f64> {
     before.rsplit([',', '(']).next()?.trim().parse().ok()
 }
 
-/// Color a llama-server log line: errors red, warnings yellow, milestones
+/// The speed after `tg=<tokens>` in basalt's `done` lines, and in the `live`
+/// ones it prints during a reply.
+fn parse_basalt_tps(line: &str) -> Option<f64> {
+    let (_, rest) = line.strip_prefix("[server] ")?.split_once(" tg=")?;
+    let speed = rest.split_whitespace().nth(1)?;
+    speed.strip_suffix("t/s")?.parse().ok()
+}
+
+/// Color a server log line: errors red, warnings yellow, milestones
 /// green, timings pink, and the leading tag (`srv`, `slot`, `load_tensors:`)
 /// in a stable color of its own.
 fn colorize(line: &str) -> String {
@@ -833,7 +835,7 @@ fn colorize(line: &str) -> String {
     if lower.contains("warn") {
         return line.to_string().with(WARN).to_string();
     }
-    if lower.contains("tokens per second") {
+    if lower.contains("tokens per second") || parse_basalt_tps(line).is_some() {
         return line.to_string().with(PINK).to_string();
     }
     if lower.contains("listening")
@@ -867,6 +869,12 @@ mod tests {
         let p = "prompt eval time =  50.00 ms / 10 tokens (5.00 ms per token, 200.00 tokens per second)";
         assert_eq!(parse_tps(p), None);
         assert_eq!(parse_tps("srv  eval time: nothing"), None);
+        let b = "[server] s1 done  pp=40/0c 0.2s  tg=500 134.8t/s acc=55% dl=2.3  ttft=0.2s  end=length";
+        assert_eq!(parse_tps(b), Some(134.8));
+        let live = "[server] live | s1 tg=388/500 143.8t/s | total 144t/s";
+        assert_eq!(parse_tps(live), Some(143.8));
+        let legend = "[server] legend   pp=prompt read  tg=generation  c=cached";
+        assert_eq!(parse_tps(legend), None);
     }
 
     #[test]

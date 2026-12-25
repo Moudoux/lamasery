@@ -1,14 +1,14 @@
 # lamasery
 
-A home for your llamas: pick a llama.cpp model from a menu, run it, watch its
-colored output, and point the llama.cpp web UI, Claude Code or any other tool
+A home for your llamas: pick a model from a menu, run it with llama.cpp or
+Basalt, watch its colored output, and point the web UI, Claude Code or any other tool
 at it.
 
 ```
 cargo build --release
 ./target/release/lamasery -c lamasery.yaml      # or put lamasery.yaml next to the binary
 ./target/release/lamasery -c lamasery.yaml qwen # skip the menu, start a matching model
-./target/release/lamasery -c lamasery.yaml check  # validate, print each llama-server command
+./target/release/lamasery -c lamasery.yaml check  # validate, print each server command
 ./target/release/lamasery init                  # write an example config next to the binary
 ```
 
@@ -18,7 +18,7 @@ Without `--config`, lamasery reads `lamasery.yaml` next to its own binary.
 
 | key | |
 |---|---|
-| `o` | open the llama.cpp web UI in your browser |
+| `o` | open the server's web UI in your browser |
 | `t` | launch a tool (Claude Code, a shell with OpenAI env vars, ...) against the model |
 | `r` | restart (or start again after it exits) |
 | `l` | pause / resume log output |
@@ -83,9 +83,32 @@ in, so they always match the running model. The example config sets up the
         {"providers": {"lamasery": {"baseUrl": "${api_base}", ...}}}
 ```
 
+## Basalt models
+
+[Basalt](https://github.com/FahadAlAlawi/basalt-RTX40) is another engine for
+NVIDIA cards. It runs `.basalt` packs of the models it supports. Point
+`basalt` at its binary (run `uv sync` in its folder first) and mark the models
+that use it; llama.cpp stays the default:
+
+```yaml
+basalt: ~/basalt/bin/basalt
+basalt_args:          # given to every basalt model
+  --kv: int8
+models:
+  - name: Qwen4 35B (basalt)
+    backend: basalt
+    model: ${models}/Qwen4-35B-A3B-NVFP4.basalt
+    alias: qwen4
+    max_output: 32768   # what tools ask for at most; basalt has no -n
+    args:
+      --max-context: 131072
+```
+
+`common_args` and `mcp_servers` only go to llama-server.
+
 ## MCP servers
 
-`mcp_servers` gives every model the same MCP tools: lamasery passes them to
+`mcp_servers` gives every llama.cpp model the same MCP tools: lamasery passes them to
 each llama-server (`--mcp-servers-config`), which runs them and offers their
 tools in its web UI. Keys go in `lamasery.env` next to the config (or the
 `env_file` you set), one `NAME=value` per line, and are written as `${NAME}`:

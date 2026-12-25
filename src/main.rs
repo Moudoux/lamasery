@@ -10,7 +10,7 @@ mod server;
 mod session;
 mod term;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
@@ -45,7 +45,7 @@ enum Cmd {
         #[arg(long)]
         force: bool,
     },
-    /// Validate the config and print the llama-server command for each model.
+    /// Validate the config and print the server command for each model.
     Check,
     /// Forward stdio MCP to an HTTP server; llama-server runs this for
     /// `mcp_servers` entries with a url.
@@ -88,11 +88,12 @@ fn check(path: Option<PathBuf>) -> Result<()> {
     let cfg = config::load(&path)?;
     println!("{} {}", "config".with(DIM), cfg.path.display());
     let mut problems = 0;
-    if !cfg.llama_server.is_file() {
+    for (backend, program) in missing_programs(&cfg) {
         println!(
-            "{} llama_server not found: {}",
+            "{} {} not found: {}",
             "✘".with(BAD),
-            cfg.llama_server.display()
+            backend.label(),
+            program.display()
         );
         problems += 1;
     }
@@ -114,7 +115,7 @@ fn check(path: Option<PathBuf>) -> Result<()> {
             )
             .with(DIM)
         );
-        println!("  {}", server::command_line(&cfg, m));
+        println!("  {}", server::command_line(m));
     }
     if let Some(mcp) = &cfg.mcp {
         // Names and commands only: args and env may hold keys.
@@ -198,20 +199,33 @@ fn find_model(cfg: &Config, query: &str) -> Result<usize> {
     }
 }
 
+/// Backends that models use but whose executable isn't there.
+fn missing_programs(cfg: &Config) -> Vec<(config::Backend, &Path)> {
+    let mut out = Vec::new();
+    for m in &cfg.models {
+        let entry = (m.backend, m.program.as_path());
+        if !m.program.is_file() && !out.contains(&entry) {
+            out.push(entry);
+        }
+    }
+    out
+}
+
 fn banner(cfg: &Config) {
     term::line("");
     term::line(format!(
         "  {}{}  {}",
         "lama".with(ACCENT).bold(),
         "sery".with(ACCENT2).bold(),
-        "· llama.cpp launcher".with(DIM)
+        "· local model launcher".with(DIM)
     ));
     term::line(format!("  {}", cfg.path.display().to_string().with(DIM)));
-    if !cfg.llama_server.is_file() {
+    for (backend, program) in missing_programs(cfg) {
         term::line(format!(
-            "  {} llama-server not found at {}",
+            "  {} {} not found at {}",
             "✘".with(BAD),
-            cfg.llama_server.display()
+            backend.label(),
+            program.display()
         ));
     }
     term::line("");
