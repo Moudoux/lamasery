@@ -21,7 +21,7 @@ use crate::config::{self, Config, ModelConfig, ToolConfig};
 use crate::install;
 use crate::server::{self, LogBuf, Logs, STOP_TIMEOUT, Server, Status};
 use crate::term::{self, ACCENT, ACCENT2, BAD, DIM, Item, OK, Pick, WARN};
-use crate::workdir;
+use crate::{supervise, workdir};
 
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const PINK: Color = Color::Rgb {
@@ -538,6 +538,8 @@ impl Session<'_> {
         if let Ok(dir) = std::env::current_dir() {
             env.insert("PWD".into(), dir.to_string_lossy().into_owned());
         }
+        supervise::check_program(&argv[0], env.get("PATH").map(String::as_str))?;
+        let argv = supervise::wrap(&argv);
         if self.status == Status::Loading {
             self.note(
                 "the model is still loading; requests wait until it's ready",

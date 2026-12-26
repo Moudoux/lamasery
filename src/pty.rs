@@ -178,6 +178,9 @@ pub fn run(
                 if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
                     return Err(io::Error::last_os_error());
                 }
+                // If lamasery dies, the supervisor (supervise.rs) is told to
+                // stop the tool and everything it started.
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
                 Ok(())
             })
             .spawn()

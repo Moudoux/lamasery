@@ -35,6 +35,11 @@ the session when the tool exits. lamasery emulates the terminal for the tool,
 so scrolling back through the tool's output with the terminal's own
 scrollback doesn't work while it runs.
 
+When a tool exits, or lamasery does, everything the tool started is stopped
+too, including daemons it put in the background. Desktop apps that run in their
+own systemd scope are left alone. To keep something else running, start it from
+the tool with `setsid systemd-run --user --scope <command>`.
+
 ## Config
 
 See [lamasery.example.yaml](lamasery.example.yaml) for every option. In short:

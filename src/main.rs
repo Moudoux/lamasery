@@ -9,6 +9,7 @@ mod mem;
 mod pty;
 mod server;
 mod session;
+mod supervise;
 mod term;
 mod workdir;
 
@@ -53,6 +54,13 @@ enum Cmd {
     /// `mcp_servers` entries with a url.
     #[command(hide = true)]
     McpBridge,
+    /// Run a tool and stop whatever it leaves running when it ends;
+    /// lamasery starts tools through this.
+    #[command(hide = true)]
+    Supervise {
+        #[arg(last = true, required = true)]
+        argv: Vec<String>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -61,6 +69,7 @@ fn main() -> Result<()> {
         Some(Cmd::Init { force }) => init(cli.config, force),
         Some(Cmd::Check) => check(cli.config),
         Some(Cmd::McpBridge) => mcp_http::run(),
+        Some(Cmd::Supervise { argv }) => supervise::run(&argv),
         None => run(cli.config, cli.model),
     }
 }
