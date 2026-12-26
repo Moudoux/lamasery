@@ -9,6 +9,7 @@ mod pty;
 mod server;
 mod session;
 mod term;
+mod workdir;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

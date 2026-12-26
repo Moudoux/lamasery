@@ -268,3 +268,134 @@ pub fn select(
     out.flush()?;
     Ok(pick)
 }
+
+/// Completes the text before the cursor: the new text, and the candidates
+/// to list if there are several.
+pub type Complete<'a> = &'a mut dyn FnMut(&str) -> (String, Vec<String>);
+
+/// One-line text input. Enter hands the text to `accept`, whose error is
+/// shown while the prompt stays open. Returns false if cancelled. Like the
+/// menu, it collapses to a one-line summary when done.
+pub fn prompt(
+    title: &str,
+    start: &str,
+    footer: &str,
+    complete: Complete,
+    accept: &mut dyn FnMut(&str) -> Result<(), String>,
+) -> Result<bool> {
+    let mut out = io::stdout();
+    let mut text: Vec<char> = start.chars().collect();
+    let mut cur = text.len();
+    let mut message: Option<(String, Color)> = None;
+    let mut drawn = false;
+
+    let accepted = loop {
+        if drawn {
+            queue!(
+                out,
+                MoveToColumn(0),
+                MoveUp(2),
+                Clear(ClearType::FromCursorDown)
+            )?;
+        }
+        let w = width();
+        // Keep the cursor, drawn as an inverted cell, in view.
+        let room = w - 5;
+        let from = (cur + 1).saturating_sub(room);
+        let to = text.len().min(from + room);
+        let before: String = text[from..cur].iter().collect();
+        let at = text.get(cur).copied().unwrap_or(' ');
+        let after: String = text[(cur + 1).min(to)..to].iter().collect();
+        write!(
+            out,
+            "{} {}\r\n",
+            "?".with(ACCENT).bold(),
+            fit(title, w - 3).bold()
+        )?;
+        write!(
+            out,
+            " {} {before}{}{after}\r\n",
+            "❯".with(ACCENT).bold(),
+            at.to_string().reverse()
+        )?;
+        let (hint, color) = message.take().unwrap_or((footer.to_string(), DIM));
+        write!(out, "  {}", fit(&hint, w - 3).with(color))?;
+        out.flush()?;
+        drawn = true;
+
+        let k = loop {
+            if let Some(k) = key(Duration::from_secs(1))? {
+                break k;
+            }
+        };
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        match k.code {
+            _ if is_ctrl_c(&k) => break false,
+            KeyCode::Esc => break false,
+            KeyCode::Enter => match accept(&text.iter().collect::<String>()) {
+                Ok(()) => break true,
+                Err(e) => message = Some((e, BAD)),
+            },
+            KeyCode::Tab => {
+                let head: String = text[..cur].iter().collect();
+                let (new, candidates) = complete(&head);
+                let new: Vec<char> = new.chars().collect();
+                let len = new.len();
+                text.splice(..cur, new);
+                cur = len;
+                if !candidates.is_empty() {
+                    message = Some((candidates.join("  "), ACCENT2));
+                }
+            }
+            KeyCode::Left => cur = cur.saturating_sub(1),
+            KeyCode::Right => cur = (cur + 1).min(text.len()),
+            KeyCode::Home => cur = 0,
+            KeyCode::End => cur = text.len(),
+            KeyCode::Char('a') if ctrl => cur = 0,
+            KeyCode::Char('e') if ctrl => cur = text.len(),
+            KeyCode::Char('u') if ctrl => {
+                text.drain(..cur);
+                cur = 0;
+            }
+            // Back to the previous `/`.
+            KeyCode::Char('w') if ctrl => {
+                let mut i = cur.saturating_sub(1);
+                while i > 0 && text[i - 1] != '/' {
+                    i -= 1;
+                }
+                text.drain(i..cur);
+                cur = i;
+            }
+            KeyCode::Backspace if cur > 0 => {
+                cur -= 1;
+                text.remove(cur);
+            }
+            KeyCode::Delete if cur < text.len() => {
+                text.remove(cur);
+            }
+            KeyCode::Char(c) if !ctrl && !k.modifiers.contains(KeyModifiers::ALT) => {
+                text.insert(cur, c);
+                cur += 1;
+            }
+            _ => {}
+        }
+    };
+
+    queue!(
+        out,
+        MoveToColumn(0),
+        MoveUp(2),
+        Clear(ClearType::FromCursorDown)
+    )?;
+    if accepted {
+        write!(
+            out,
+            "{} {} {}\r\n",
+            "✔".with(OK),
+            title.with(DIM),
+            text.iter().collect::<String>().with(ACCENT2)
+        )?;
+    }
+    out.flush()?;
+    Ok(accepted)
+}

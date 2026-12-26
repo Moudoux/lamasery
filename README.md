@@ -25,6 +25,10 @@ Without `--config`, lamasery reads `lamasery.yaml` next to its own binary.
 | `c` | clear the screen |
 | `q`, `ctrl-c` | stop the server and go back to the menu (`ctrl-c` twice kills) |
 
+Tools start in the directory you ran lamasery from. To use another one, press
+`d` in the `t` menu (or pick "Working directory") and type a path; tab completes
+it. It stays set for every tool and model until you quit lamasery.
+
 Tools run in this terminal above the status bar, which stays visible (model
 status, VRAM and RAM, tok/s). The server keeps running and you're back in
 the session when the tool exits. lamasery emulates the terminal for the tool,

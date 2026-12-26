@@ -21,6 +21,7 @@ use crate::config::{self, Config, ModelConfig, ToolConfig};
 use crate::install;
 use crate::server::{self, LogBuf, Logs, STOP_TIMEOUT, Server, Status};
 use crate::term::{self, ACCENT, ACCENT2, BAD, DIM, Item, OK, Pick, WARN};
+use crate::workdir;
 
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const PINK: Color = Color::Rgb {
@@ -482,7 +483,7 @@ impl Session<'_> {
             return Ok(());
         }
         clear_status();
-        let items: Vec<Item> = self
+        let mut items: Vec<Item> = self
             .cfg
             .tools
             .iter()
@@ -495,10 +496,26 @@ impl Session<'_> {
                 Item::new(&t.name, hint, Color::Reset)
             })
             .collect();
+        let n = items.len();
+        items.push(Item::new("Working directory", workdir::label(), DIM));
         let title = format!("Launch with {}", self.model.name);
-        let Pick::Index(i) = term::select(&title, &items, 0, "", "enter launch · esc cancel")?
-        else {
-            return Ok(());
+        let i = loop {
+            let pick = term::select(
+                &title,
+                &items,
+                0,
+                "d",
+                "enter launch · d change directory · esc cancel",
+            )?;
+            match pick {
+                Pick::Index(i) if i < n => break i,
+                Pick::Index(_) | Pick::Key(_) => {
+                    if workdir::change()? {
+                        items[n].hint = workdir::label();
+                    }
+                }
+                Pick::Cancel => return Ok(()),
+            }
         };
         let tool = self.cfg.tools[i].clone();
         if let Err(e) = self.launch(&tool) {
@@ -510,7 +527,11 @@ impl Session<'_> {
     fn launch(&mut self, tool: &ToolConfig) -> Result<()> {
         let ctx = server::fetch_ctx(&server::base_url(&self.cfg.host, self.model.port));
         self.prepare(tool, ctx)?;
-        let (argv, env) = tool_command(self.cfg, tool, self.model, ctx)?;
+        let (argv, mut env) = tool_command(self.cfg, tool, self.model, ctx)?;
+        // The directory itself is inherited, but some programs trust $PWD.
+        if let Ok(dir) = std::env::current_dir() {
+            env.insert("PWD".into(), dir.to_string_lossy().into_owned());
+        }
         if self.status == Status::Loading {
             self.note(
                 "the model is still loading; requests wait until it's ready",
@@ -526,15 +547,23 @@ impl Session<'_> {
             };
             full.extend(argv);
             spawn_detached(&full, &[], &env)?;
-            self.note(&format!("launched {} in a new window", tool.name), ACCENT2);
+            self.note(
+                &format!(
+                    "launched {} in a new window, in {}",
+                    tool.name,
+                    workdir::label()
+                ),
+                ACCENT2,
+            );
             return Ok(());
         }
 
         self.flush_logs();
         self.note(
             &format!(
-                "launching {}: the server keeps running; exit it to come back here",
-                tool.name
+                "launching {} in {}: the server keeps running; exit it to come back here",
+                tool.name,
+                workdir::label()
             ),
             ACCENT2,
         );
@@ -758,6 +787,10 @@ fn tool_vars(
         ("model".to_string(), m.model_id()),
         ("model_name".to_string(), m.name.clone()),
     ]);
+    // Our own $PWD is stale once another directory was picked.
+    if let Ok(dir) = std::env::current_dir() {
+        vars.insert("PWD".into(), dir.to_string_lossy().into_owned());
+    }
     if let Some(c) = ctx.or_else(|| m.configured_ctx()) {
         vars.insert("ctx".into(), c.to_string());
     }
