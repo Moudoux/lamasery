@@ -85,8 +85,9 @@ models:
     #   CUDA_VISIBLE_DEVICES: "0"
 
   # A model served by basalt. `args` are flags of `basalt serve` and
-  # `basalt --help`; `mcp_servers` below don't apply, since basalt has no MCP
-  # client (tools you launch, such as pi, still get them).
+  # `basalt --help`. With `mcp_servers` below, a second llama-server without a
+  # model gives it the web UI and the MCP tools; that needs `llama_server` and
+  # a loopback `host`.
   # - name: Qwen4 35B A3B (basalt)
   #   backend: basalt        # default: llama
   #   model: ${models}/Qwen4-35B-A3B-NVFP4.basalt
@@ -96,8 +97,8 @@ models:
   #   args:
   #     --max-context: 131072
 
-# MCP servers every model gets: lamasery passes them to each llama-server
-# with --mcp-servers-config. llama-server starts them itself and offers their
+# MCP servers every model gets: lamasery passes them to llama-server with
+# --mcp-servers-config. llama-server starts them itself and offers their
 # tools in its web UI (Llama Chat) as <server>_<tool>.
 #
 # A server is either a program llama-server starts (stdio):

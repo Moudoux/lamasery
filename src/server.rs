@@ -14,10 +14,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
-use crate::config::{Backend, Config, ModelConfig};
+use crate::config::{Backend, Config, ModelConfig, WebTools};
+use crate::gateway::{self, Gateway, Routes};
 
 /// Grace period between SIGTERM and SIGKILL.
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+/// The same for the tools server, which holds no model.
+const TOOLS_STOP_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Log lines shared between reader threads and the UI, mirrored to a file
 /// with timestamps when one is open.
@@ -126,6 +129,85 @@ pub struct Server {
     pub stopping_since: Option<Instant>,
     health: Arc<AtomicU8>,
     alive: Arc<AtomicBool>,
+    logs: Logs,
+    front: Option<Front>,
+}
+
+/// What gives basalt's web UI the MCP tools (see `gateway`).
+struct Front {
+    // Dropped in this order: stop taking requests, then stop the server.
+    _gateway: Gateway,
+    tools: ToolsServer,
+    /// Where basalt itself listens.
+    model_url: String,
+}
+
+/// A llama-server without a model, which runs the MCP servers and serves
+/// the web UI.
+struct ToolsServer {
+    child: Child,
+    alive: Arc<AtomicBool>,
+}
+
+impl ToolsServer {
+    fn spawn(cfg: &Config, m: &ModelConfig, port: u16, logs: &Logs) -> Result<Self> {
+        let mcp = cfg.mcp.as_ref().context("no MCP servers configured")?;
+        mcp.write().context("cannot write the MCP servers config")?;
+        let mut cmd = Command::new(&cfg.llama_server);
+        cmd.args(["--host", "127.0.0.1", "--port", &port.to_string()])
+            .arg("--mcp-servers-config")
+            .arg(&mcp.path)
+            .current_dir(&m.working_dir)
+            .env_remove("LLAMA_API_KEY");
+        // A key that basalt asks for guards the tools too. It goes in the
+        // environment, as one CSV field: llama-server takes a list there.
+        if let Some(key) = m.flag(&["--api-key"]).filter(|k| !k.is_empty()) {
+            cmd.env("LLAMA_API_KEY", format!("\"{}\"", key.replace('"', "\"\"")));
+        }
+        if let Some(file) = m.flag(&["--api-key-file"]).filter(|f| !f.is_empty()) {
+            cmd.args(["--api-key-file", file]);
+        }
+        let child = spawn_child(&mut cmd, logs, "[tools] ")
+            .with_context(|| format!("cannot start {}", cfg.llama_server.display()))?;
+        Ok(Self {
+            child,
+            alive: Arc::new(AtomicBool::new(true)),
+        })
+    }
+
+    /// Signal it and the MCP servers it started.
+    fn signal(&self, sig: libc::c_int) {
+        // SAFETY: plain syscall, on the process group made at spawn time.
+        unsafe {
+            libc::kill(-(self.child.id() as libc::pid_t), sig);
+        }
+    }
+
+    /// Whether it just exited; true once.
+    fn exited(&mut self) -> bool {
+        self.alive.load(Ordering::Relaxed)
+            && matches!(self.child.try_wait(), Ok(Some(_)))
+            && self.alive.swap(false, Ordering::Relaxed)
+    }
+}
+
+impl Drop for ToolsServer {
+    fn drop(&mut self) {
+        let was_alive = self.alive.swap(false, Ordering::Relaxed);
+        if !was_alive {
+            return; // reaped already, so its pid may be someone else's
+        }
+        self.signal(libc::SIGTERM);
+        let deadline = Instant::now() + TOOLS_STOP_TIMEOUT;
+        while Instant::now() < deadline {
+            if !matches!(self.child.try_wait(), Ok(None)) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        self.signal(libc::SIGKILL);
+        let _ = self.child.wait();
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,9 +269,9 @@ pub fn port_in_use(host: &str, port: u16) -> bool {
     std::net::TcpListener::bind((h, port)).is_err()
 }
 
-pub fn command_line(m: &ModelConfig) -> String {
+pub fn command_line(m: &ModelConfig, host: &str, port: &str) -> String {
     let mut parts = vec![m.program.to_string_lossy().into_owned()];
-    parts.extend(m.argv.iter().cloned());
+    parts.extend(m.argv_at(host, port));
     shell_words::join(parts)
 }
 
@@ -218,41 +300,46 @@ impl Server {
         if let (Some(mcp), Backend::Llama) = (&cfg.mcp, m.backend) {
             mcp.write().context("cannot write the MCP servers config")?;
         }
-        let mut cmd = Command::new(&m.program);
-        cmd.args(&m.argv)
-            .envs(&m.env)
-            .current_dir(&m.working_dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            // Own process group: Ctrl-C in a tool we launch in this terminal
-            // must not reach the servers, and stop() can signal the group.
-            .process_group(0);
-        // SAFETY: prctl is async-signal-safe. If lamasery dies without
-        // cleaning up, the kernel sends the server SIGTERM.
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-                Ok(())
-            });
-        }
+        // With the gateway, it has the model's port and basalt a private one.
+        let (host, port, front) = match cfg.web_tools(m) {
+            WebTools::Gateway => {
+                let (port, tools_port) = gateway::free_ports()?;
+                let tools = ToolsServer::spawn(cfg, m, tools_port, &logs)?;
+                let routes = Routes {
+                    model: ([127, 0, 0, 1], port).into(),
+                    ui: ([127, 0, 0, 1], tools_port).into(),
+                    ui_alive: tools.alive.clone(),
+                };
+                let front = Front {
+                    _gateway: Gateway::start(&cfg.host, m.port, routes)?,
+                    tools,
+                    model_url: base_url("127.0.0.1", port),
+                };
+                ("127.0.0.1", port, Some(front))
+            }
+            WebTools::Unavailable(why) => {
+                log(
+                    &logs,
+                    format!("[lamasery] no MCP tools in the web UI: {why}"),
+                );
+                (cfg.host.as_str(), m.port, None)
+            }
+            WebTools::NotNeeded => (cfg.host.as_str(), m.port, None),
+        };
 
-        log(&logs, format!("$ {}", command_line(m)));
-        let mut child = cmd
-            .spawn()
+        let port_arg = port.to_string();
+        let mut cmd = Command::new(&m.program);
+        cmd.args(m.argv_at(host, &port_arg))
+            .envs(&m.env)
+            .current_dir(&m.working_dir);
+        log(&logs, format!("$ {}", command_line(m, host, &port_arg)));
+        let child = spawn_child(&mut cmd, &logs, "")
             .with_context(|| format!("cannot start {}", m.program.display()))?;
         let pid = child.id();
-
         let alive = Arc::new(AtomicBool::new(true));
-        if let Some(out) = child.stdout.take() {
-            spawn_reader(out, logs.clone());
-        }
-        if let Some(err) = child.stderr.take() {
-            spawn_reader(err, logs.clone());
-        }
 
         let health = Arc::new(AtomicU8::new(HEALTH_LOADING));
-        spawn_health(base_url(&cfg.host, m.port), health.clone(), alive.clone());
+        spawn_health(base_url(host, port), health.clone(), alive.clone());
 
         Ok(Self {
             child,
@@ -262,7 +349,14 @@ impl Server {
             stopping_since: None,
             health,
             alive,
+            logs,
+            front,
         })
+    }
+
+    /// Where the model's server itself listens, when the gateway has its port.
+    pub fn behind_gateway(&self) -> Option<&str> {
+        self.front.as_ref().map(|f| f.model_url.as_str())
     }
 
     /// Ask the server to stop; `poll` escalates to SIGKILL after a timeout.
@@ -297,6 +391,14 @@ impl Server {
         if let Ok(Some(st)) = self.child.try_wait() {
             self.alive.store(false, Ordering::Relaxed);
             return (status_from_exit(st), Some(st));
+        }
+        if let Some(f) = &mut self.front
+            && f.tools.exited()
+        {
+            log(
+                &self.logs,
+                "[lamasery] the MCP tools server exited; the web UI is basalt's own until a restart",
+            );
         }
         if let Some(t) = self.stopping_since {
             if t.elapsed() > STOP_TIMEOUT {
@@ -333,7 +435,33 @@ impl Drop for Server {
     }
 }
 
-fn spawn_reader(stream: impl Read + Send + 'static, logs: Logs) {
+/// Start a server with its output going to `logs`, each line after `prefix`.
+fn spawn_child(cmd: &mut Command, logs: &Logs, prefix: &'static str) -> std::io::Result<Child> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        // Own process group: Ctrl-C in a tool we launch in this terminal
+        // must not reach the servers, and stop() can signal the group.
+        .process_group(0);
+    // SAFETY: prctl is async-signal-safe. If lamasery dies without
+    // cleaning up, the kernel sends the server SIGTERM.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn()?;
+    if let Some(out) = child.stdout.take() {
+        spawn_reader(out, logs.clone(), prefix);
+    }
+    if let Some(err) = child.stderr.take() {
+        spawn_reader(err, logs.clone(), prefix);
+    }
+    Ok(child)
+}
+
+fn spawn_reader(stream: impl Read + Send + 'static, logs: Logs, prefix: &'static str) {
     thread::spawn(move || {
         let mut reader = BufReader::new(stream);
         let mut buf = Vec::new();
@@ -346,7 +474,7 @@ fn spawn_reader(stream: impl Read + Send + 'static, logs: Logs) {
                     // Progress output redraws with \r; keep the last state.
                     let text = text.trim_end_matches(['\n', '\r']);
                     let text = text.rsplit('\r').next().unwrap_or("");
-                    log(&logs, clean(text));
+                    log(&logs, format!("{prefix}{}", clean(text)));
                 }
             }
         }

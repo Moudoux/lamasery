@@ -1,6 +1,7 @@
 //! lamasery: pick a llama.cpp model, run it, and point your tools at it.
 
 mod config;
+mod gateway;
 mod install;
 mod mcp;
 mod mcp_http;
@@ -18,7 +19,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use crossterm::style::{Color, Stylize};
 
-use config::Config;
+use config::{Config, WebTools};
 use term::{ACCENT, ACCENT2, BAD, DIM, Item, Pick};
 
 #[derive(Parser)]
@@ -116,7 +117,24 @@ fn check(path: Option<PathBuf>) -> Result<()> {
             )
             .with(DIM)
         );
-        println!("  {}", server::command_line(m));
+        let (host, port) = match cfg.web_tools(m) {
+            WebTools::Gateway => {
+                println!(
+                    "  {}",
+                    "llama-server adds the web UI and MCP tools; basalt gets a free port".with(DIM)
+                );
+                ("127.0.0.1", "<free port>".to_string())
+            }
+            WebTools::Unavailable(why) => {
+                println!(
+                    "  {} no MCP tools in the web UI: {why}",
+                    "!".with(term::WARN)
+                );
+                (cfg.host.as_str(), m.port.to_string())
+            }
+            WebTools::NotNeeded => (cfg.host.as_str(), m.port.to_string()),
+        };
+        println!("  {}", server::command_line(m, host, &port));
     }
     if let Some(mcp) = &cfg.mcp {
         // Names and commands only: args and env may hold keys.

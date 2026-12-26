@@ -180,7 +180,7 @@ impl Session<'_> {
                 continue;
             };
             let running = self.server.is_some();
-            match k.code {
+            match term::shortcut(&k) {
                 _ if term::is_ctrl_c(&k) => {
                     if !running {
                         self.leave = true;
@@ -250,6 +250,12 @@ impl Session<'_> {
                 url.with(ACCENT2).underlined(),
                 format!("model id: {}", self.model.model_id()).with(DIM),
             ));
+            if let Some(own) = self.server.as_ref().and_then(Server::behind_gateway) {
+                term::line(format!(
+                    "  {}",
+                    format!("web UI with your MCP tools; basalt's own page: {own}").with(DIM)
+                ));
+            }
         }
         if exit.is_none() {
             return;

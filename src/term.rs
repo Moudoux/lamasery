@@ -112,6 +112,15 @@ pub fn is_ctrl_c(k: &KeyEvent) -> bool {
     k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c')
 }
 
+/// The key as a shortcut: letters match in either case, so shortcuts still
+/// work with Caps Lock on.
+pub fn shortcut(k: &KeyEvent) -> KeyCode {
+    match k.code {
+        KeyCode::Char(c) => KeyCode::Char(c.to_ascii_lowercase()),
+        code => code,
+    }
+}
+
 /// Truncate to `max` characters, adding an ellipsis.
 pub fn fit(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
@@ -229,7 +238,7 @@ pub fn select(
         let Some(k) = key(Duration::from_secs(1))? else {
             continue;
         };
-        match k.code {
+        match shortcut(&k) {
             _ if is_ctrl_c(&k) => break Pick::Cancel,
             KeyCode::Up | KeyCode::Char('k') => sel = (sel + items.len() - 1) % items.len(),
             KeyCode::Down | KeyCode::Char('j') => sel = (sel + 1) % items.len(),

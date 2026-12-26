@@ -178,6 +178,7 @@ fn default_log_lines() -> usize {
 pub struct Config {
     pub path: PathBuf,
     pub host: String,
+    pub llama_server: PathBuf,
     pub vars: BTreeMap<String, String>,
     pub browser: Option<String>,
     pub terminal: Option<Vec<String>>,
@@ -190,7 +191,7 @@ pub struct Config {
     pub tools_dir: PathBuf,
     /// Keys for `mcp_servers`, as `NAME=value` lines.
     pub env_file: PathBuf,
-    /// MCP servers every llama-server gets, if any are configured.
+    /// MCP servers every model's web UI gets, if any are configured.
     pub mcp: Option<crate::mcp::Mcp>,
 }
 
@@ -206,12 +207,54 @@ pub struct ModelConfig {
     /// Most tokens per reply that tools should ask for.
     pub max_output: Option<u64>,
     pub working_dir: PathBuf,
-    /// Fully expanded argv for `program`, excluding the binary itself.
+    /// Fully expanded argv for `program`, excluding the binary itself and
+    /// the address to listen on (see `argv_at`).
     pub argv: Vec<String>,
     pub env: BTreeMap<String, String>,
 }
 
+/// Whether a basalt model's web UI gets the tools of `mcp_servers`, which
+/// takes a llama-server next to it (see `gateway`).
+#[derive(Debug, PartialEq, Eq)]
+pub enum WebTools {
+    /// Nothing to add: no MCP servers, or llama-server runs them itself.
+    NotNeeded,
+    /// Not possible here, and why.
+    Unavailable(String),
+    Gateway,
+}
+
+impl Config {
+    pub fn web_tools(&self, m: &ModelConfig) -> WebTools {
+        if self.mcp.is_none() || m.backend != Backend::Basalt {
+            return WebTools::NotNeeded;
+        }
+        // llama-server refuses to offer tools to the network without a key.
+        // Behind the gateway it can't tell, so don't go there at all.
+        if !crate::gateway::is_loopback(&self.host) {
+            return WebTools::Unavailable(format!(
+                "`host` is {}, and they're only offered on a loopback address",
+                self.host
+            ));
+        }
+        if !self.llama_server.is_file() {
+            return WebTools::Unavailable(format!(
+                "they need llama-server, which isn't at {}",
+                self.llama_server.display()
+            ));
+        }
+        WebTools::Gateway
+    }
+}
+
 impl ModelConfig {
+    /// The whole argv for a server listening on `host` and `port`.
+    pub fn argv_at(&self, host: &str, port: &str) -> Vec<String> {
+        let mut argv = self.argv.clone();
+        argv.extend(["--host", host, "--port", port].map(String::from));
+        argv
+    }
+
     /// Context size per request as configured, if it is.
     pub fn configured_ctx(&self) -> Option<u64> {
         let number = |flags: &[&str]| self.arg_value(flags)?.parse::<u64>().ok();
@@ -229,6 +272,17 @@ impl ModelConfig {
     /// Value of the last occurrence of any of `flags` in the argv.
     pub fn arg_value(&self, flags: &[&str]) -> Option<&str> {
         last_value(&self.argv, flags)
+    }
+
+    /// Like `arg_value`, also finding `--flag=value`.
+    pub fn flag(&self, flags: &[&str]) -> Option<&str> {
+        self.argv.iter().enumerate().rev().find_map(|(i, a)| {
+            if flags.contains(&a.as_str()) {
+                return self.argv.get(i + 1).map(String::as_str);
+            }
+            let (name, value) = a.split_once('=')?;
+            flags.contains(&name).then_some(value)
+        })
     }
 
     /// The model id that clients should request.
@@ -403,19 +457,14 @@ pub fn load(path: &Path) -> Result<Config> {
         if let Some(a) = &m.alias {
             argv.extend(["--alias".into(), a.clone()]);
         }
-        // basalt has no MCP client.
+        // basalt has no MCP client; its web UI gets the tools through the
+        // gateway instead (see `web_tools`).
         if let (Some(mcp), Backend::Llama) = (&mcp, m.backend) {
             argv.extend([
                 "--mcp-servers-config".into(),
                 mcp.path.to_string_lossy().into_owned(),
             ]);
         }
-        argv.extend([
-            "--host".into(),
-            raw.host.clone(),
-            "--port".into(),
-            m.port.to_string(),
-        ]);
         // basalt has no flag for this; llama-server's own limit is `-n`.
         let max_output = m.max_output.or_else(|| {
             let n = last_value(&argv, &["-n", "--predict", "--n-predict"])?;
@@ -500,6 +549,7 @@ pub fn load(path: &Path) -> Result<Config> {
     Ok(Config {
         path,
         host: raw.host,
+        llama_server,
         vars,
         browser: raw.browser,
         terminal: raw.terminal,
@@ -686,6 +736,22 @@ mod tests {
         for llama_only in ["-m", "-fa", "--mcp-servers-config"] {
             assert!(!b.argv.iter().any(|a| a == llama_only), "{llama_only}");
         }
+        assert!(
+            b.argv_at("h", "1")
+                .ends_with(&["--host", "h", "--port", "1"].map(String::from))
+        );
+
+        // The web UI's tools need llama-server and a loopback host.
+        assert_eq!(cfg.web_tools(l), WebTools::NotNeeded);
+        assert!(matches!(cfg.web_tools(b), WebTools::Unavailable(_)));
+        let mut cfg = cfg.clone();
+        cfg.llama_server = p.clone();
+        assert_eq!(cfg.web_tools(&cfg.models[1]), WebTools::Gateway);
+        cfg.host = "0.0.0.0".into();
+        assert!(matches!(
+            cfg.web_tools(&cfg.models[1]),
+            WebTools::Unavailable(_)
+        ));
 
         std::fs::write(&p, format!("llama_server: x\n{models}")).unwrap();
         let err = load(&p).unwrap_err().to_string();

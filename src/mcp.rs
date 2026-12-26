@@ -1,4 +1,4 @@
-//! MCP servers given to every llama-server (`--mcp-servers-config`), and the
+//! MCP servers given to llama-server (`--mcp-servers-config`), and the
 //! env file holding the keys they need.
 //!
 //! Keys from the env file are only filled into `mcp_servers`, never into

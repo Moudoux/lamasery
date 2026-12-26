@@ -108,13 +108,21 @@ models:
       --max-context: 131072
 ```
 
-`common_args` and `mcp_servers` only go to llama-server.
+`common_args` only go to llama-server.
+
+Basalt can't run MCP servers, so when `mcp_servers` is set lamasery puts a
+small proxy on the model's port. A second llama-server, without a model and
+using no VRAM, serves llama.cpp's web UI and runs the MCP tools; everything
+else goes to basalt, which listens on a free local port. Basalt's own page is
+still there: its address is shown once the model is ready. This needs a
+working `llama_server` and a loopback `host`; otherwise basalt runs on its
+own, without the tools, and the log says why.
 
 ## MCP servers
 
-`mcp_servers` gives every llama.cpp model the same MCP tools: lamasery passes them to
-each llama-server (`--mcp-servers-config`), which runs them and offers their
-tools in its web UI. Keys go in `lamasery.env` next to the config (or the
+`mcp_servers` gives every model the same MCP tools: lamasery passes them to
+llama-server (`--mcp-servers-config`), which runs them and offers their tools
+in its web UI. Basalt models get the same UI and tools (see above). Keys go in `lamasery.env` next to the config (or the
 `env_file` you set), one `NAME=value` per line, and are written as `${NAME}`:
 
 ```yaml
@@ -136,7 +144,7 @@ GITHUB_TOKEN=github_pat_...
 MAIL_TOKEN=...
 ```
 
-These tools show up in llama-server's web UI. Tools you launch with `t`
+These tools show up in the web UI. Tools you launch with `t`
 talk to the model's API and don't see them; to give one the same servers,
 write `${mcp_servers}` (MCP client JSON, keys filled in) into one of its
 `files`. The example config does this for pi with
